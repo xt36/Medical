@@ -1,3 +1,5 @@
+# -*- coding: utf-8 -*-
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -6,6 +8,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import torch
+from PIL import Image, ImageDraw, ImageFont
 from ultralytics import YOLO
 
 from model import VideoNetModel
@@ -65,6 +68,64 @@ MIN_CPR_COUNT = 5
 HOLD_TIME_BREATH = 1.2
 BREATH_TIMEOUT = 3.0
 BREATH_IOU_THRESHOLD = 0.05
+
+FONT_CANDIDATES = [
+    Path("C:/Windows/Fonts/msyh.ttc"),
+    Path("C:/Windows/Fonts/simhei.ttf"),
+    Path("C:/Windows/Fonts/simsun.ttc"),
+]
+_FONT_CACHE = {}
+
+
+def configure_console_encoding():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
+def contains_non_ascii(text):
+    return any(ord(char) > 127 for char in text)
+
+
+def get_display_font(size):
+    if size not in _FONT_CACHE:
+        for font_path in FONT_CANDIDATES:
+            if font_path.exists():
+                _FONT_CACHE[size] = ImageFont.truetype(str(font_path), size)
+                break
+        else:
+            _FONT_CACHE[size] = ImageFont.load_default()
+    return _FONT_CACHE[size]
+
+
+def draw_text(frame, text, origin, font_scale, color, thickness=1):
+    if not contains_non_ascii(text):
+        cv2.putText(
+            frame,
+            text,
+            origin,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            color,
+            thickness,
+        )
+        return
+
+    font_size = max(12, int(font_scale * 32))
+    font = get_display_font(font_size)
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    pil_image = Image.fromarray(rgb_frame)
+    draw = ImageDraw.Draw(pil_image)
+    x, y = origin
+    draw.text(
+        (x, max(0, y - font_size)),
+        text,
+        font=font,
+        fill=(color[2], color[1], color[0]),
+        stroke_width=max(0, thickness - 1),
+        stroke_fill=(0, 0, 0),
+    )
+    frame[:] = cv2.cvtColor(np.asarray(pil_image), cv2.COLOR_RGB2BGR)
 
 
 def find_model_file(model_dir: Path) -> Path:
@@ -287,8 +348,6 @@ def detect_hand_landmarks(landmarker, frame, timestamp_ms):
 
 class CompressionTracker:
     def __init__(self):
-        self.warning_msg = ""
-        self.warning_time = 0.0
         self.reset_round()
 
     def reset_round(self):
@@ -336,10 +395,9 @@ class CompressionTracker:
 
         if self.last_press_time > 0 and current_time - self.last_press_time > CPR_TIMEOUT:
             if self.count < MIN_CPR_COUNT:
-                self.warning_msg = f"KEEP PRESSING! Count: {self.count} < {MIN_CPR_COUNT}"
-                self.warning_time = current_time
-                self.last_press_time = 0.0
-                print(f"【警告】按压中断！当前按压仅 {self.count} 次 (<{MIN_CPR_COUNT}次)，请继续按压！")
+                short_count = self.count
+                print(f"【警告】按压中断！当前按压仅 {short_count} 次 (<{MIN_CPR_COUNT} 次)，计数已归零，请继续按压！")
+                self.reset_round()
                 return False
 
             if self.first_press_time is not None and self.last_counted_press_time is not None:
@@ -433,20 +491,18 @@ def draw_ui(
     h, w, _ = frame.shape
     cv2.rectangle(frame, (0, 0), (w, 96), (0, 0, 0), -1)
 
-    cv2.putText(
+    draw_text(
         frame,
         state_msg,
         (20, 36),
-        cv2.FONT_HERSHEY_SIMPLEX,
         0.8,
         color,
         2,
     )
-    cv2.putText(
+    draw_text(
         frame,
         f"Round: {round_index}/{TOTAL_ROUNDS} | State: {state}",
         (20, 72),
-        cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
         (220, 220, 220),
         2,
@@ -457,11 +513,10 @@ def draw_ui(
         f"{classifier_state['last_conf']:.2f} "
         f"hits={classifier_state['hits']}/{CLASSIFIER_STABLE_HITS}"
     )
-    cv2.putText(
+    draw_text(
         frame,
         pred_text,
         (20, h - 70),
-        cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
         (255, 255, 255),
         2,
@@ -471,11 +526,10 @@ def draw_ui(
         f"CPR: {compression_tracker.count} presses, "
         f"{compression_tracker.frequency:.1f} bpm"
     )
-    cv2.putText(
+    draw_text(
         frame,
         cpr_text,
         (20, h - 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
         (0, 255, 0),
         2,
@@ -485,26 +539,14 @@ def draw_ui(
         f"Breaths: total={breath_tracker.total_count}, "
         f"round={breath_tracker.round_count}, IoU={breath_tracker.current_iou:.3f}"
     )
-    cv2.putText(
+    draw_text(
         frame,
         breath_text,
         (20, h - 12),
-        cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
         (0, 150, 255),
         2,
     )
-
-    if compression_tracker.warning_msg and time.time() - compression_tracker.warning_time < 3.0:
-        cv2.putText(
-            frame,
-            compression_tracker.warning_msg,
-            (max(20, w // 2 - 320), h // 2),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1.1,
-            (0, 0, 255),
-            4,
-        )
 
 
 def print_transition(message):
@@ -514,6 +556,8 @@ def print_transition(message):
 
 
 def main():
+    configure_console_encoding()
+
     print("=" * 70)
     print("CPR 考核汇总脚本")
     print("=" * 70)
